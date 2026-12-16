@@ -211,7 +211,7 @@ public class DeathScythePlugin extends JavaPlugin implements Listener {
 
         double cosHalf = Math.cos(Math.toRadians(FAN_HALF_ANGLE_DEG));
         final Vector fdir = dir;
-        List<LivingEntity> targets = w.getNearbyLivingEntities(origin, FAN_RANGE + 1, 2.5, FAN_RANGE + 1,
+        java.util.Collection<LivingEntity> targets = w.getNearbyLivingEntities(origin, FAN_RANGE + 1, 2.5, FAN_RANGE + 1,
                 en -> en != p && !(en instanceof ArmorStand) && !en.isDead() && validTarget(en));
 
         inFan = true;
