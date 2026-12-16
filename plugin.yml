@@ -1,0 +1,13 @@
+name: DeathScythe
+version: 1.0.0
+main: com.example.deathscythe.DeathScythePlugin
+api-version: "26.3"
+description: Custom weapon - Reaper's Scythe
+commands:
+  deathscythe:
+    description: Give the Reaper's Scythe
+    usage: /deathscythe give [player]
+    permission: deathscythe.give
+permissions:
+  deathscythe.give:
+    default: op
