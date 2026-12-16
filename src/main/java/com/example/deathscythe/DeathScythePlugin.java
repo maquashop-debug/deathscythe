@@ -70,7 +70,18 @@ public class DeathScythePlugin extends JavaPlugin implements Listener {
     private NamespacedKey recipeKey;
     private final Map<UUID, Long> lastSwing = new HashMap<>();
     private final Map<UUID, Long> lastZone = new HashMap<>();
+    private final Map<UUID, Integer> slashCount = new HashMap<>();
     private boolean inFan = false;
+
+    // 斬擊樣式：{傾斜角度, 是否反向}。每揮一次換下一種，所以方向每次都不同
+    private static final double[][] SLASH_PATTERNS = {
+            {0, 0},     // 水平 左→右
+            {45, 0},    // 斜劈（右上→左下）
+            {0, 1},     // 水平 右→左
+            {-45, 1},   // 反向斜劈
+            {80, 0},    // 近乎垂直 下劈
+            {-80, 1},   // 近乎垂直 上撩
+    };
 
     @Override
     public void onEnable() {
@@ -167,6 +178,7 @@ public class DeathScythePlugin extends JavaPlugin implements Listener {
     public void onQuit(PlayerQuitEvent e) {
         lastSwing.remove(e.getPlayer().getUniqueId());
         lastZone.remove(e.getPlayer().getUniqueId());
+        slashCount.remove(e.getPlayer().getUniqueId());
     }
 
     // ---------- 普通攻擊：前方 3 格扇形 ----------
@@ -201,13 +213,10 @@ public class DeathScythePlugin extends JavaPlugin implements Listener {
         dir.normalize();
         World w = p.getWorld();
 
-        // 特效：沿扇形外緣畫一道弧
-        Particle.DustOptions dust = new Particle.DustOptions(Color.fromRGB(150, 60, 220), 1.2f);
-        for (double a = -FAN_HALF_ANGLE_DEG; a <= FAN_HALF_ANGLE_DEG; a += 8) {
-            Vector v = dir.clone().rotateAroundY(Math.toRadians(a)).multiply(FAN_RANGE);
-            w.spawnParticle(Particle.DUST, origin.clone().add(v).add(0, 1.0, 0), 1, 0, 0, 0, 0, dust);
-        }
-        w.playSound(origin, Sound.ENTITY_PLAYER_ATTACK_SWEEP, 1f, 0.8f);
+        // 特效：每次不同方向的斬擊弧
+        int n = slashCount.merge(p.getUniqueId(), 1, Integer::sum);
+        playSlash(p, dir, n);
+        w.playSound(origin, Sound.ENTITY_PLAYER_ATTACK_SWEEP, 1f, 0.7f + 0.1f * (n % 4));
 
         double cosHalf = Math.cos(Math.toRadians(FAN_HALF_ANGLE_DEG));
         final Vector fdir = dir;
@@ -226,10 +235,61 @@ public class DeathScythePlugin extends JavaPlugin implements Listener {
                 }
                 double dmg = DMG_MIN + ThreadLocalRandom.current().nextDouble() * (DMG_MAX - DMG_MIN);
                 t.damage(dmg, p);
+                w.spawnParticle(Particle.CRIT, t.getLocation().add(0, t.getHeight() / 2, 0), 12, 0.3, 0.4, 0.3, 0.25);
+                w.spawnParticle(Particle.SOUL, t.getLocation().add(0, t.getHeight() / 2, 0), 5, 0.25, 0.4, 0.25, 0.03);
             }
         } finally {
             inFan = false;
         }
+    }
+
+    private void playSlash(Player p, Vector f, int n) {
+        double[] pat = SLASH_PATTERNS[n % SLASH_PATTERNS.length];
+        final double tilt = Math.toRadians(pat[0]);
+        final boolean reverse = pat[1] == 1;
+        final Vector right = f.clone().crossProduct(new Vector(0, 1, 0)).normalize();
+        final Vector lateral = right.clone().rotateAroundAxis(f, tilt);
+        final Location base = p.getLocation().add(0, 1.1, 0);
+        final World w = p.getWorld();
+        final double[] radii = {1.4, 1.9, 2.4, 2.9};
+        final Particle.DustOptions[] colors = {
+                new Particle.DustOptions(Color.fromRGB(60, 0, 110), 2.0f),
+                new Particle.DustOptions(Color.fromRGB(130, 40, 220), 2.0f),
+                new Particle.DustOptions(Color.fromRGB(190, 110, 255), 2.2f),
+                new Particle.DustOptions(Color.fromRGB(245, 230, 255), 2.4f)
+        };
+        final int steps = 4;
+
+        new BukkitRunnable() {
+            int step = 0;
+
+            @Override
+            public void run() {
+                if (step >= steps) {
+                    cancel();
+                    return;
+                }
+                double from = -FAN_HALF_ANGLE_DEG + (2 * FAN_HALF_ANGLE_DEG) * step / steps;
+                double to = -FAN_HALF_ANGLE_DEG + (2 * FAN_HALF_ANGLE_DEG) * (step + 1) / steps;
+                for (double a = from; a <= to; a += 2.5) {
+                    double ang = Math.toRadians(reverse ? -a : a);
+                    for (int i = 0; i < radii.length; i++) {
+                        double r = radii[i];
+                        Vector v = f.clone().multiply(Math.cos(ang) * r)
+                                .add(lateral.clone().multiply(Math.sin(ang) * r));
+                        Location l = base.clone().add(v);
+                        w.spawnParticle(Particle.DUST, l, 1, 0, 0, 0, 0, colors[i]);
+                        if (i == radii.length - 1) {
+                            w.spawnParticle(Particle.CRIT, l, 1, 0.03, 0.03, 0.03, 0.02);
+                        }
+                    }
+                }
+                if (step == 1) {
+                    w.spawnParticle(Particle.SWEEP_ATTACK, base.clone().add(f.clone().multiply(2.0)), 1, 0, 0, 0, 0);
+                }
+                step++;
+            }
+        }.runTaskTimer(this, 0L, 1L);
     }
 
     private boolean validTarget(LivingEntity en) {
@@ -262,7 +322,7 @@ public class DeathScythePlugin extends JavaPlugin implements Listener {
 
     private void castZone(Player caster) {
         final Location fixedCenter = caster.getLocation().clone();
-        caster.getWorld().playSound(fixedCenter, Sound.ENTITY_WITHER_SPAWN, 0.6f, 1.6f);
+        fixedCenter.getWorld().playSound(fixedCenter, Sound.ENTITY_WITHER_SPAWN, 0.8f, 1.4f);
 
         new BukkitRunnable() {
             int tick = 0;
@@ -276,39 +336,83 @@ public class DeathScythePlugin extends JavaPlugin implements Listener {
                 Location c = ZONE_FOLLOWS_CASTER ? caster.getLocation() : fixedCenter;
                 World w = c.getWorld();
 
-                drawZone(w, c);
+                drawZone(w, c, tick);
 
                 if (tick % 20 == 0) {
-                    DamageSource src = DamageSource.builder(DamageType.WITHER)
-                            .withCausingEntity(caster).withDirectEntity(caster).build();
-                    for (LivingEntity t : w.getNearbyLivingEntities(c, ZONE_RADIUS, 2.5, ZONE_RADIUS,
-                            en -> en != caster && !(en instanceof ArmorStand) && !en.isDead() && validTarget(en))) {
-                        double dx = t.getLocation().getX() - c.getX();
-                        double dz = t.getLocation().getZ() - c.getZ();
-                        if (Math.sqrt(dx * dx + dz * dz) > ZONE_RADIUS) continue;
-                        t.addPotionEffect(new PotionEffect(PotionEffectType.WITHER, WITHER_EFFECT_TICKS, 0));
-                        t.damage(ZONE_EXTRA_DPS, src);
-                    }
+                    zoneDamage(caster, w, c);
                 }
-                tick += 5;
+                tick += 2;
             }
-        }.runTaskTimer(this, 0L, 5L);
+        }.runTaskTimer(this, 0L, 2L);
     }
 
-    private void drawZone(World w, Location c) {
-        Particle.DustOptions ring = new Particle.DustOptions(Color.fromRGB(70, 0, 110), 1.6f);
-        int points = (int) (2 * Math.PI * ZONE_RADIUS / 0.5);
+    private void zoneDamage(Player caster, World w, Location c) {
+        DamageSource src = DamageSource.builder(DamageType.WITHER)
+                .withCausingEntity(caster).withDirectEntity(caster).build();
+        for (LivingEntity t : w.getNearbyLivingEntities(c, ZONE_RADIUS, 3.0, ZONE_RADIUS,
+                en -> en != caster && !(en instanceof ArmorStand) && !en.isDead() && validTarget(en))) {
+            double dx = t.getLocation().getX() - c.getX();
+            double dz = t.getLocation().getZ() - c.getZ();
+            if (Math.sqrt(dx * dx + dz * dz) > ZONE_RADIUS) continue;
+            t.addPotionEffect(new PotionEffect(PotionEffectType.WITHER, WITHER_EFFECT_TICKS, 0));
+            t.setNoDamageTicks(0); // 避免被剛剛的無敵幀吃掉傷害
+            t.damage(ZONE_EXTRA_DPS, src);
+            w.spawnParticle(Particle.SOUL, t.getLocation().add(0, t.getHeight() / 2, 0), 8, 0.3, 0.5, 0.3, 0.03);
+        }
+    }
+
+    private void drawZone(World w, Location c, int tick) {
+        Particle.DustOptions bright = new Particle.DustOptions(Color.fromRGB(190, 80, 255), 2.4f);
+        Particle.DustOptions dark = new Particle.DustOptions(Color.fromRGB(25, 0, 45), 2.6f);
+        Particle.DustOptions spoke = new Particle.DustOptions(Color.fromRGB(140, 50, 210), 1.8f);
+        double y = c.getY() + 0.15;
+        double rot = tick * 0.04;
+
+        // 外圈：亮紫與近黑交錯，兩個高度
+        int points = (int) (2 * Math.PI * ZONE_RADIUS / 0.4);
         for (int i = 0; i < points; i++) {
             double a = 2 * Math.PI * i / points;
-            Location l = c.clone().add(Math.cos(a) * ZONE_RADIUS, 0.1, Math.sin(a) * ZONE_RADIUS);
-            w.spawnParticle(Particle.DUST, l, 1, 0, 0, 0, 0, ring);
+            double x = c.getX() + Math.cos(a) * ZONE_RADIUS;
+            double z = c.getZ() + Math.sin(a) * ZONE_RADIUS;
+            Particle.DustOptions o = (i % 2 == 0) ? bright : dark;
+            w.spawnParticle(Particle.DUST, new Location(w, x, y, z), 1, 0, 0, 0, 0, o);
+            if (i % 2 == 0) {
+                w.spawnParticle(Particle.DUST, new Location(w, x, y + 0.7, z), 1, 0, 0, 0, 0, o);
+            }
         }
+
+        // 中圈（半徑 60%）
+        double r2 = ZONE_RADIUS * 0.6;
+        int p2 = (int) (2 * Math.PI * r2 / 0.5);
+        for (int i = 0; i < p2; i++) {
+            double a = 2 * Math.PI * i / p2 - rot;
+            w.spawnParticle(Particle.DUST, new Location(w, c.getX() + Math.cos(a) * r2, y, c.getZ() + Math.sin(a) * r2),
+                    1, 0, 0, 0, 0, spoke);
+        }
+
+        // 旋轉輻條（六條）
+        for (int k = 0; k < 6; k++) {
+            double a = rot + k * Math.PI / 3;
+            for (double d = 0.8; d <= ZONE_RADIUS; d += 0.7) {
+                w.spawnParticle(Particle.DUST, new Location(w, c.getX() + Math.cos(a) * d, y, c.getZ() + Math.sin(a) * d),
+                        1, 0, 0, 0, 0, spoke);
+            }
+        }
+
+        // 邊緣向上噴出的靈魂火焰柱
+        for (int i = 0; i < 12; i++) {
+            double a = 2 * Math.PI * i / 12 + rot;
+            Location l = new Location(w, c.getX() + Math.cos(a) * ZONE_RADIUS, y, c.getZ() + Math.sin(a) * ZONE_RADIUS);
+            w.spawnParticle(Particle.SOUL_FIRE_FLAME, l, 0, 0, 1, 0, 0.12);
+        }
+
+        // 區域內的黑煙與靈魂
         ThreadLocalRandom r = ThreadLocalRandom.current();
-        for (int i = 0; i < 14; i++) {
+        for (int i = 0; i < 10; i++) {
             double a = r.nextDouble() * 2 * Math.PI;
             double d = Math.sqrt(r.nextDouble()) * ZONE_RADIUS;
-            Location l = c.clone().add(Math.cos(a) * d, 0.1, Math.sin(a) * d);
-            w.spawnParticle(r.nextBoolean() ? Particle.SMOKE : Particle.SOUL, l, 1, 0.1, 0.3, 0.1, 0.01);
+            Location l = new Location(w, c.getX() + Math.cos(a) * d, y, c.getZ() + Math.sin(a) * d);
+            w.spawnParticle(r.nextBoolean() ? Particle.LARGE_SMOKE : Particle.SOUL, l, 1, 0.2, 0.2, 0.2, 0.02);
         }
     }
 }
