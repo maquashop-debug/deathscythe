@@ -20,6 +20,7 @@ import org.bukkit.damage.DamageType;
 import org.bukkit.entity.ArmorStand;
 import org.bukkit.entity.Display;
 import org.bukkit.entity.ItemDisplay;
+import org.bukkit.entity.TextDisplay;
 import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
@@ -32,6 +33,7 @@ import org.bukkit.event.player.PlayerAnimationType;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.player.PlayerSwapHandItemsEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.EquipmentSlotGroup;
 import org.bukkit.inventory.ItemFlag;
@@ -77,12 +79,17 @@ public class DeathScythePlugin extends JavaPlugin implements Listener {
     private static final double SWORD_DMG_MIN = 7.0;
     private static final double SWORD_DMG_MAX = 9.0;
     private static final double SWORD_ATTACK_SPEED = 3.0;
-    private static final int SWORD_COUNT = 100;               // 萬劍歸宗的劍數
+    private static final int SWORD_TOTAL = 10000;             // 萬劍歸宗總共射出的劍數
+    private static final int SWORD_POOL = 500;                // 同時存在的飛劍實體上限（太卡就調小，總數不變、只是持續更久）
     private static final double SWORD_SKILL_DAMAGE = 2.0;     // 每把劍傷害
     private static final long SWORD_COOLDOWN_MS = 20_000;     // 技能冷卻 20 秒
     private static final double SWORD_RANGE = 15.0;           // 射程（格）
     private static final int SWORD_WINDUP_TICKS = 30;         // 浮起蓄力 1.5 秒
-    private static final int SWORD_LAUNCH_SPREAD_TICKS = 40;  // 之後 2 秒內陸續不規則射出
+    private static final int SWORD_LAUNCH_SPREAD_TICKS = 40;  // 第一批在 2 秒內陸續不規則射出
+    private static final int SWORD_REFORM_MAX_TICKS = 4;      // 飛劍回到陣型後最多再等幾 tick 才射出
+    // ===== F 鍵展示設定 =====
+    private static final int SHOWCASE_TICKS = 80;             // 展示持續 4 秒
+    private static final long SHOWCASE_COOLDOWN_MS = 6_000;   // 展示冷卻 6 秒
     private static final float SWORD_DISPLAY_SIZE = 2.0f;     // 飛劍的大小
     // 貼圖中劍尖的方向（右上角 = 1,1）。如果飛出去時劍尖方向不對，把 TIP_X 改成 -1 試試
     private static final float TIP_X = 1f;
@@ -95,7 +102,15 @@ public class DeathScythePlugin extends JavaPlugin implements Listener {
     private final Map<UUID, Long> lastZone = new HashMap<>();
     private final Map<UUID, Integer> slashCount = new HashMap<>();
     private final Map<UUID, Long> lastSwordSkill = new HashMap<>();
-    private final Set<ItemDisplay> activeDisplays = new HashSet<>();
+    private final Set<Display> activeDisplays = new HashSet<>();
+    private final Map<UUID, Long> lastShowcase = new HashMap<>();
+    private static final Particle.DustOptions STREAK = new Particle.DustOptions(Color.fromRGB(150, 240, 255), 1.3f);
+    private static final Particle.DustOptions RING_DUST = new Particle.DustOptions(Color.fromRGB(120, 230, 255), 1.8f);
+    private static final Particle.DustOptions[] SLASH_COLORS = {
+            new Particle.DustOptions(Color.fromRGB(40, 150, 200), 2.2f),
+            new Particle.DustOptions(Color.fromRGB(120, 230, 255), 2.4f),
+            new Particle.DustOptions(Color.fromRGB(245, 255, 255), 2.6f)
+    };
     private NamespacedKey swordKey;
     private NamespacedKey swordRecipeKey;
     private boolean inFan = false;
@@ -140,7 +155,7 @@ public class DeathScythePlugin extends JavaPlugin implements Listener {
     public void onDisable() {
         getServer().removeRecipe(recipeKey);
         getServer().removeRecipe(swordRecipeKey);
-        for (ItemDisplay d : new ArrayList<>(activeDisplays)) {
+        for (Display d : new ArrayList<>(activeDisplays)) {
             if (d.isValid()) d.remove();
         }
         activeDisplays.clear();
@@ -193,7 +208,7 @@ public class DeathScythePlugin extends JavaPlugin implements Listener {
                 line("攻擊速度：3", NamedTextColor.RED),
                 Component.empty(),
                 line("右鍵：萬劍歸宗", NamedTextColor.GREEN),
-                line("身後浮出百把飛劍，隨後交錯突刺而出，", NamedTextColor.GRAY),
+                line("身後浮出漫天飛劍，一萬把劍交錯突刺而出，", NamedTextColor.GRAY),
                 line("每把飛劍造成 2 點傷害。", NamedTextColor.GRAY),
                 line("冷卻：20 秒", NamedTextColor.DARK_GRAY)
         ));
@@ -271,6 +286,7 @@ public class DeathScythePlugin extends JavaPlugin implements Listener {
         lastZone.remove(e.getPlayer().getUniqueId());
         slashCount.remove(e.getPlayer().getUniqueId());
         lastSwordSkill.remove(e.getPlayer().getUniqueId());
+        lastShowcase.remove(e.getPlayer().getUniqueId());
     }
 
     // ---------- 普通攻擊：前方 3 格扇形 ----------
@@ -534,11 +550,110 @@ public class DeathScythePlugin extends JavaPlugin implements Listener {
         }
     }
 
+    // ---------- F 鍵展示 ----------
+    @EventHandler
+    public void onSwapHand(PlayerSwapHandItemsEvent e) {
+        ItemStack held = e.getOffHandItem(); // 換手後會到副手 = 目前主手拿的
+        boolean sword = isSword(held);
+        if (!sword && !isScythe(held)) return;
+        e.setCancelled(true);
+
+        Player p = e.getPlayer();
+        long now = System.currentTimeMillis();
+        Long last = lastShowcase.get(p.getUniqueId());
+        if (last != null && now - last < SHOWCASE_COOLDOWN_MS) return;
+        lastShowcase.put(p.getUniqueId(), now);
+        showcase(p, held.clone(), sword);
+    }
+
+    private Location showcaseSpot(Player p, int tick) {
+        Location spot = p.getEyeLocation().clone().add(horizontalDir(p).multiply(2.2)).add(0, -0.1 + Math.sin(tick * 0.15) * 0.1, 0);
+        spot.setYaw(tick * 14f);
+        spot.setPitch(0f);
+        return spot;
+    }
+
+    private Component buildInfo(ItemStack item) {
+        ItemMeta m = item.getItemMeta();
+        Component out = Component.empty();
+        if (m.displayName() != null) out = out.append(m.displayName());
+        List<Component> lore = m.lore();
+        if (lore != null) {
+            for (Component c : lore) out = out.append(Component.newline()).append(c);
+        }
+        return out;
+    }
+
+    private void showcase(Player p, ItemStack item, boolean sword) {
+        World w = p.getWorld();
+        Location base = showcaseSpot(p, 0);
+        Component info = buildInfo(item);
+        float size = sword ? 3.2f : 3.0f;
+
+        ItemDisplay idisp = w.spawn(base, ItemDisplay.class, d -> {
+            d.setItemStack(item);
+            d.setItemDisplayTransform(ItemDisplay.ItemDisplayTransform.FIXED);
+            d.setBrightness(new Display.Brightness(15, 15));
+            d.setTeleportDuration(2);
+            d.setPersistent(false);
+            d.setTransformation(new Transformation(new Vector3f(0, 0, 0), new Quaternionf(),
+                    new Vector3f(size, size, size), new Quaternionf()));
+        });
+        TextDisplay tdisp = w.spawn(base.clone().add(0, 2.0, 0), TextDisplay.class, t -> {
+            t.text(info);
+            t.setBillboard(Display.Billboard.CENTER);
+            t.setBackgroundColor(Color.fromARGB(110, 0, 0, 0));
+            t.setAlignment(TextDisplay.TextAlignment.CENTER);
+            t.setLineWidth(400);
+            t.setBrightness(new Display.Brightness(15, 15));
+            t.setTeleportDuration(2);
+            t.setPersistent(false);
+            t.setTransformation(new Transformation(new Vector3f(0, 0, 0), new Quaternionf(),
+                    new Vector3f(1.3f, 1.3f, 1.3f), new Quaternionf()));
+        });
+        activeDisplays.add(idisp);
+        activeDisplays.add(tdisp);
+        w.playSound(base, Sound.BLOCK_ENCHANTMENT_TABLE_USE, 1f, 1.2f);
+        w.playSound(base, Sound.BLOCK_AMETHYST_BLOCK_CHIME, 1f, 1.5f);
+
+        final Particle.DustOptions dust = sword ? RING_DUST : new Particle.DustOptions(Color.fromRGB(170, 70, 255), 1.8f);
+        final Particle spark = sword ? Particle.END_ROD : Particle.SOUL_FIRE_FLAME;
+
+        new BukkitRunnable() {
+            int tick = 0;
+
+            @Override
+            public void run() {
+                if (!p.isOnline() || tick >= SHOWCASE_TICKS || !idisp.isValid()) {
+                    activeDisplays.remove(idisp);
+                    activeDisplays.remove(tdisp);
+                    if (idisp.isValid()) idisp.remove();
+                    if (tdisp.isValid()) tdisp.remove();
+                    cancel();
+                    return;
+                }
+                Location spot = showcaseSpot(p, tick);
+                idisp.teleport(spot);
+                tdisp.teleport(spot.clone().add(0, 2.0, 0));
+
+                // 環繞光環
+                for (int i = 0; i < 18; i++) {
+                    double a = tick * 0.12 + i * Math.PI * 2 / 18;
+                    double y = Math.sin(a * 2 + tick * 0.1) * 0.5;
+                    Location l = spot.clone().add(Math.cos(a) * 1.5, y, Math.sin(a) * 1.5);
+                    w.spawnParticle(Particle.DUST, l, 1, 0, 0, 0, 0, dust);
+                }
+                if (tick % 3 == 0) w.spawnParticle(spark, spot, 3, 0.4, 0.6, 0.4, 0.02);
+                tick++;
+            }
+        }.runTaskTimer(this, 0L, 1L);
+    }
+
     // ---------- 仙劍右鍵技能：萬劍歸宗 ----------
     private static class Blade {
         ItemDisplay disp;
         double lateral, back, height, phase, speed, roll, traveled;
-        int spawnTick, launchTick;
+        int id, spawnTick, launchTick, reformState; // reformState: 0 正常 / 1 隱藏待搬移 / 2 已搬移待顯示
         boolean launched, dead;
         Vector pos = new Vector();
         Vector vel = new Vector();
@@ -562,38 +677,51 @@ public class DeathScythePlugin extends JavaPlugin implements Listener {
                 new Vector3f(SWORD_DISPLAY_SIZE, SWORD_DISPLAY_SIZE, SWORD_DISPLAY_SIZE), new Quaternionf());
     }
 
+    private Transformation hiddenTransform() {
+        return new Transformation(new Vector3f(0, 0, 0), new Quaternionf(),
+                new Vector3f(0, 0, 0), new Quaternionf());
+    }
+
+    private void assignFormation(Blade b, ThreadLocalRandom r) {
+        double phi = Math.toRadians(r.nextDouble(-80, 80));
+        double rad = 2.2 + r.nextDouble() * 4.0;
+        b.lateral = Math.sin(phi) * rad;
+        b.height = 1.0 + Math.cos(phi) * rad * 0.85;
+        b.back = 1.2 + r.nextDouble() * 1.8;
+        b.phase = r.nextDouble() * Math.PI * 2;
+        b.speed = 1.8 + r.nextDouble() * 0.6;
+        b.roll = r.nextDouble() * Math.PI * 2;
+        b.traveled = 0;
+        b.hit.clear();
+    }
+
     private void castSwords(Player caster) {
         ThreadLocalRandom rnd = ThreadLocalRandom.current();
+        final int pool = Math.min(SWORD_POOL, SWORD_TOTAL);
         final List<Blade> blades = new ArrayList<>();
-        final int perLayer = 20;
-        for (int i = 0; i < SWORD_COUNT; i++) {
+        for (int i = 0; i < pool; i++) {
             Blade b = new Blade();
-            int layer = i / perLayer;
-            int idx = i % perLayer;
-            double phi = Math.toRadians(-80 + 160.0 * idx / (perLayer - 1));
-            double r = 2.2 + 0.9 * layer;
-            b.lateral = Math.sin(phi) * r + rnd.nextDouble(-0.25, 0.25);
-            b.height = 1.0 + Math.cos(phi) * r * 0.85 + rnd.nextDouble(-0.25, 0.25);
-            b.back = 1.2 + 0.35 * layer + rnd.nextDouble(0, 0.3);
-            b.phase = rnd.nextDouble() * Math.PI * 2;
-            b.spawnTick = i / 5;
+            b.id = i;
+            assignFormation(b, rnd);
+            b.spawnTick = i / 20;
             b.launchTick = SWORD_WINDUP_TICKS + rnd.nextInt(SWORD_LAUNCH_SPREAD_TICKS);
-            b.speed = 1.3 + rnd.nextDouble() * 0.6;
-            b.roll = rnd.nextDouble() * Math.PI * 2;
             blades.add(b);
         }
         caster.getWorld().playSound(caster.getLocation(), Sound.BLOCK_BEACON_ACTIVATE, 1f, 1.6f);
+        caster.getWorld().playSound(caster.getLocation(), Sound.ENTITY_ENDER_DRAGON_GROWL, 0.5f, 1.8f);
 
         new BukkitRunnable() {
             int tick = 0;
+            int tickets = SWORD_TOTAL - pool; // 還能再補射的劍數
 
             @Override
             public void run() {
-                if (!caster.isOnline() || caster.isDead() || tick > 400) {
+                if (!caster.isOnline() || caster.isDead() || tick > 1500) {
                     cleanup(blades);
                     cancel();
                     return;
                 }
+                ThreadLocalRandom r = ThreadLocalRandom.current();
                 World w = caster.getWorld();
                 Location origin = caster.getLocation();
                 Location eye = caster.getEyeLocation();
@@ -601,9 +729,13 @@ public class DeathScythePlugin extends JavaPlugin implements Listener {
                 Vector right = f.clone().crossProduct(new Vector(0, 1, 0)).normalize();
                 Vector look = eye.getDirection();
                 java.util.Collection<LivingEntity> cands = null;
+                Set<UUID> fxDone = new HashSet<>();
                 DamageSource src = DamageSource.builder(DamageType.MAGIC)
                         .withCausingEntity(caster).withDirectEntity(caster).build();
                 int alive = 0;
+
+                if (tick <= 12) shockwave(w, origin, tick);
+                if (tick >= SWORD_WINDUP_TICKS && tick % 4 == 0) bigSlash(w, eye, look, right);
 
                 for (Blade b : blades) {
                     if (b.dead) continue;
@@ -626,21 +758,30 @@ public class DeathScythePlugin extends JavaPlugin implements Listener {
                                 d.setItemStack(createSword());
                                 d.setItemDisplayTransform(ItemDisplay.ItemDisplayTransform.FIXED);
                                 d.setBrightness(new Display.Brightness(15, 15));
-                                d.setTeleportDuration(2);
+                                d.setTeleportDuration(3);
                                 d.setPersistent(false);
                                 d.setTransformation(tr);
                             });
                             activeDisplays.add(b.disp);
-                            w.spawnParticle(Particle.END_ROD, l, 3, 0.1, 0.1, 0.1, 0.02);
-                        } else {
+                            if (b.id % 4 == 0) w.spawnParticle(Particle.END_ROD, l, 2, 0.1, 0.1, 0.1, 0.02);
+                        } else if (b.reformState == 1) {
+                            b.disp.setTeleportDuration(0);
                             b.disp.teleport(l);
-                            if (tick % 3 == 0) b.disp.setTransformation(orient(face, b.roll));
+                            b.reformState = 2;
+                        } else if (b.reformState == 2) {
+                            b.disp.setTeleportDuration(3);
+                            b.disp.setTransformation(orient(face, b.roll));
+                            b.disp.teleport(l);
+                            b.reformState = 0;
+                        } else if ((tick + b.id) % 2 == 0) {
+                            b.disp.teleport(l);
+                            if ((tick + b.id) % 6 == 0) b.disp.setTransformation(orient(face, b.roll));
                         }
 
-                        if (tick >= b.launchTick) {
+                        if (b.reformState == 0 && tick >= b.launchTick) {
                             // 不規則發射：目標點在前方，左右兩側的劍會往對側偏，形成交錯
-                            double tl = -b.lateral * 0.6 + rnd().nextDouble(-2.5, 2.5);
-                            double tv = rnd().nextDouble(-1.0, 2.5);
+                            double tl = -b.lateral * 0.6 + r.nextDouble(-2.5, 2.5);
+                            double tv = r.nextDouble(-1.0, 2.5);
                             Vector target = eye.toVector()
                                     .add(look.clone().multiply(SWORD_RANGE))
                                     .add(right.clone().multiply(tl))
@@ -648,9 +789,10 @@ public class DeathScythePlugin extends JavaPlugin implements Listener {
                             Vector dir = target.subtract(b.pos).normalize();
                             b.vel = dir.clone().multiply(b.speed);
                             b.launched = true;
+                            b.disp.setTeleportDuration(1);
                             b.disp.setTransformation(orient(dir, b.roll));
-                            if (rnd().nextInt(5) == 0) {
-                                w.playSound(l, Sound.ITEM_TRIDENT_THROW, 0.6f, 1.5f + rnd().nextFloat() * 0.4f);
+                            if (r.nextInt(12) == 0) {
+                                w.playSound(l, Sound.ITEM_TRIDENT_THROW, 0.5f, 1.5f + r.nextFloat() * 0.4f);
                             }
                         }
                         continue;
@@ -662,12 +804,29 @@ public class DeathScythePlugin extends JavaPlugin implements Listener {
                     b.traveled += b.speed;
                     Location nl = new Location(w, b.pos.getX(), b.pos.getY(), b.pos.getZ());
                     if (b.traveled > SWORD_RANGE + 2 || !w.getBlockAt(nl).isPassable()) {
-                        w.spawnParticle(Particle.END_ROD, nl, 4, 0.1, 0.1, 0.1, 0.05);
-                        removeBlade(b);
+                        if (b.id % 3 == 0) w.spawnParticle(Particle.END_ROD, nl, 2, 0.1, 0.1, 0.1, 0.05);
+                        if (tickets > 0) {
+                            tickets--;
+                            assignFormation(b, r);
+                            b.launched = false;
+                            b.reformState = 1;
+                            b.launchTick = tick + 4 + r.nextInt(SWORD_REFORM_MAX_TICKS + 1);
+                            b.disp.setTransformation(hiddenTransform());
+                        } else {
+                            removeBlade(b);
+                        }
                         continue;
                     }
                     b.disp.teleport(nl);
-                    if (tick % 2 == 0) w.spawnParticle(Particle.END_ROD, nl, 1, 0, 0, 0, 0);
+
+                    // 拖尾光線
+                    if ((tick + b.id) % 6 == 0) {
+                        for (int k = 1; k <= 3; k++) {
+                            Vector tp = b.pos.clone().subtract(b.vel.clone().multiply(0.45 * k));
+                            w.spawnParticle(Particle.DUST, new Location(w, tp.getX(), tp.getY(), tp.getZ()),
+                                    1, 0, 0, 0, 0, STREAK);
+                        }
+                    }
 
                     if (cands == null) {
                         cands = w.getNearbyLivingEntities(origin, SWORD_RANGE + 6, 12, SWORD_RANGE + 6,
@@ -681,7 +840,11 @@ public class DeathScythePlugin extends JavaPlugin implements Listener {
                             b.hit.add(t.getUniqueId());
                             t.setNoDamageTicks(0); // 每把劍都獨立算傷害
                             t.damage(SWORD_SKILL_DAMAGE, src);
-                            w.spawnParticle(Particle.CRIT, nl, 5, 0.2, 0.2, 0.2, 0.25);
+                            if (fxDone.add(t.getUniqueId())) {
+                                Location tl2 = t.getLocation().add(0, t.getHeight() / 2, 0);
+                                w.spawnParticle(Particle.SWEEP_ATTACK, tl2, 1, 0.3, 0.3, 0.3, 0);
+                                w.spawnParticle(Particle.CRIT, tl2, 8, 0.3, 0.4, 0.3, 0.3);
+                            }
                         }
                     }
                 }
@@ -696,8 +859,50 @@ public class DeathScythePlugin extends JavaPlugin implements Listener {
         }.runTaskTimer(this, 0L, 1L);
     }
 
-    private ThreadLocalRandom rnd() {
-        return ThreadLocalRandom.current();
+    // 施放瞬間的擴散光環與光柱
+    private void shockwave(World w, Location o, int tick) {
+        double rad = 0.5 + tick * 0.9;
+        int pts = 40;
+        for (int i = 0; i < pts; i++) {
+            double a = 2 * Math.PI * i / pts;
+            w.spawnParticle(Particle.DUST, o.clone().add(Math.cos(a) * rad, 0.15, Math.sin(a) * rad),
+                    1, 0, 0, 0, 0, RING_DUST);
+        }
+        for (int i = 0; i < 4; i++) {
+            w.spawnParticle(Particle.END_ROD, o.clone().add(0, 0.2, 0), 0, 0, 1, 0, 0.4);
+        }
+    }
+
+    // 空中橫掃過去的巨大劍氣月牙（每次角度、位置、彎曲方向都不同）
+    private void bigSlash(World w, Location eye, Vector look, Vector right) {
+        ThreadLocalRandom r = ThreadLocalRandom.current();
+        Vector lk = look.clone().normalize();
+        double tilt = Math.toRadians(r.nextDouble(-80, 80));
+        Vector u = right.clone().rotateAroundAxis(lk, tilt);
+        Vector wv = lk.clone().crossProduct(u).normalize();
+        double radius = r.nextDouble(4.0, 7.0);
+        double dist = r.nextDouble(5.0, 9.0);
+        double bow = r.nextBoolean() ? 1 : -1;
+        Vector center = eye.toVector()
+                .add(lk.clone().multiply(dist))
+                .add(right.clone().multiply(r.nextDouble(-2.5, 2.5)))
+                .add(new Vector(0, r.nextDouble(-1.0, 2.0), 0));
+
+        for (int layer = 0; layer < 3; layer++) {
+            double rr = radius * (1 - 0.04 * layer);
+            for (int k = 0; k <= 40; k++) {
+                double ang = Math.toRadians(-70 + 3.5 * k);
+                Vector pt = center.clone()
+                        .add(u.clone().multiply(Math.sin(ang) * rr))
+                        .add(wv.clone().multiply(bow * (1 - Math.cos(ang)) * rr * 0.6 + layer * 0.12));
+                Location l = new Location(w, pt.getX(), pt.getY(), pt.getZ());
+                w.spawnParticle(Particle.DUST, l, 1, 0, 0, 0, 0, SLASH_COLORS[layer]);
+                if (layer == 2 && k % 5 == 0) w.spawnParticle(Particle.END_ROD, l, 1, 0, 0, 0, 0);
+            }
+        }
+        Location cl = new Location(w, center.getX(), center.getY(), center.getZ());
+        w.spawnParticle(Particle.SWEEP_ATTACK, cl, 1, 0, 0, 0, 0);
+        w.playSound(cl, Sound.ENTITY_PLAYER_ATTACK_SWEEP, 0.8f, 0.6f + r.nextFloat() * 0.4f);
     }
 
     private void removeBlade(Blade b) {
