@@ -6,7 +6,7 @@ description: Custom weapons - Reaper's Scythe and Immortal Sword
 commands:
   deathscythe:
     description: Give the Reaper's Scythe
-    usage: /deathscythe <give|sword> [player]
+    usage: /deathscythe <give|sword|boss> [player]
     permission: deathscythe.give
 permissions:
   deathscythe.give:
